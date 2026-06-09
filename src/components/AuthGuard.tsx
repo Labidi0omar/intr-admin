@@ -6,7 +6,7 @@ interface AuthGuardProps {
   children: React.ReactNode;
 }
 
-const ADMIN_EMAIL = 'labidiomar04@gmail.com';
+const ADMIN_EMAIL = 'test@gmail.com';
 
 export default function AuthGuard({ children }: AuthGuardProps) {
   const [session, setSession] = useState<any>(null);
