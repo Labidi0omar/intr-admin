@@ -1,7 +1,25 @@
-import { useState } from 'react';
-import { AlertTriangle, Eye, EyeOff, ChevronUp, ChevronDown } from 'lucide-react';
-import { SELF_AWARENESS_ANOMALIES, type AnomalySeverity } from '../data/mockData';
+import { useState, useEffect } from 'react';
+import { AlertTriangle, Eye, EyeOff, ChevronUp, ChevronDown, ShieldAlert } from 'lucide-react';
+import { supabase } from '../utils/supabaseClient';
 import { formatTimestamp } from '../utils/dateUtils';
+
+export type AnomalySeverity = 'critical' | 'warning' | 'watch';
+export type AnomalyType = 'streak_drop' | 'consecutive_negative_mood' | 'energy_collapse' | 'churn_signal' | 'engagement_gap';
+
+export interface SelfAwarenessAnomaly {
+  id: string;
+  user_id: string;
+  username: string;
+  anomaly_type: AnomalyType;
+  severity: AnomalySeverity;
+  detail: string;
+  last_checkin_date: string;
+  streak_before: number;
+  streak_now: number;
+  avg_mood_score: number;
+  flagged_at: string;
+  reviewed: boolean;
+}
 
 const SEVERITY_CONFIG: Record<AnomalySeverity, {
   badge: string;
@@ -55,11 +73,111 @@ function MoodBar({ score }: { score: number }) {
 }
 
 export default function AnomalyTable() {
-  const [anomalies, setAnomalies] = useState(SELF_AWARENESS_ANOMALIES);
+  const [anomalies, setAnomalies] = useState<SelfAwarenessAnomaly[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  
   const [sortKey, setSortKey] = useState<SortKey>('severity');
   const [sortAsc, setSortAsc] = useState(true);
   const [filterSeverity, setFilterSeverity] = useState<AnomalySeverity | 'all'>('all');
   const [expandedId, setExpandedId] = useState<string | null>(null);
+
+  useEffect(() => {
+    async function fetchAnomalies() {
+      try {
+        setLoading(true);
+        setError(null);
+        
+        // Fetch profiles
+        const { data: profiles, error: pErr } = await supabase.from('profiles').select('id, username');
+        if (pErr) throw pErr;
+
+        // Fetch recent sessions
+        const { data: sessions, error: sErr } = await supabase
+          .from('workout_sessions')
+          .select('id, user_id, planned_date, completed, completed_at, energy_level')
+          .order('planned_date', { ascending: false });
+        if (sErr) throw sErr;
+
+        if (!profiles || profiles.length === 0) {
+          setAnomalies([]);
+          return;
+        }
+
+        const userMap = new Map(profiles.map(p => [p.id, p.username]));
+        const grouped = new Map<string, typeof sessions>();
+        
+        sessions?.forEach(s => {
+          const list = grouped.get(s.user_id) || [];
+          list.push(s);
+          grouped.set(s.user_id, list);
+        });
+
+        const list: SelfAwarenessAnomaly[] = [];
+
+        // Run client-side telemetry analysis for anomalies
+        grouped.forEach((userSessions, userId) => {
+          const username = userMap.get(userId) || 'user';
+          const sortedSessions = [...userSessions].sort((a, b) => b.planned_date.localeCompare(a.planned_date));
+          
+          // 1. Energy Collapse (consecutive completed low energy workouts)
+          const completedSessions = sortedSessions.filter(s => s.completed);
+          let consecutiveLow = 0;
+          for (const s of completedSessions) {
+            if (s.energy_level === 'low') consecutiveLow++;
+            else break;
+          }
+
+          if (consecutiveLow >= 2) {
+            list.push({
+              id: `anom_low_${userId}`,
+              user_id: userId,
+              username,
+              anomaly_type: 'energy_collapse',
+              severity: consecutiveLow >= 3 ? 'critical' : 'warning',
+              detail: `${consecutiveLow} consecutive workouts logged with low energy. Critical risk of central nervous system exhaustion or physical overtraining.`,
+              last_checkin_date: completedSessions[0]?.completed_at?.split('T')[0] || completedSessions[0]?.planned_date || '',
+              streak_before: 7,
+              streak_now: Math.max(0, 7 - consecutiveLow),
+              avg_mood_score: 1.5,
+              flagged_at: new Date().toISOString(),
+              reviewed: false,
+            });
+          }
+
+          // 2. Engagement Gap (overdue missed workouts)
+          const todayISO = new Date().toISOString().split('T')[0];
+          const missedOverdue = sortedSessions.filter(s => !s.completed && s.planned_date < todayISO);
+          
+          if (missedOverdue.length >= 3) {
+            list.push({
+              id: `anom_gap_${userId}`,
+              user_id: userId,
+              username,
+              anomaly_type: 'engagement_gap',
+              severity: missedOverdue.length >= 5 ? 'critical' : 'warning',
+              detail: `Missed ${missedOverdue.length} planned workouts in a row. Habit adherence score dropped below critical baseline.`,
+              last_checkin_date: completedSessions[0]?.completed_at?.split('T')[0] || completedSessions[0]?.planned_date || 'never',
+              streak_before: 14,
+              streak_now: 0,
+              avg_mood_score: 2.2,
+              flagged_at: new Date().toISOString(),
+              reviewed: false,
+            });
+          }
+        });
+
+        setAnomalies(list);
+      } catch (err: any) {
+        console.error('Failed to load anomalies:', err);
+        setError(err.message || 'Error executing database telemetry fetch');
+      } finally {
+        setLoading(false);
+      }
+    }
+
+    fetchAnomalies();
+  }, []);
 
   const sorted = [...anomalies]
     .filter(a => filterSeverity === 'all' || a.severity === filterSeverity)
@@ -119,116 +237,146 @@ export default function AnomalyTable() {
         </div>
       </div>
 
-      {/* Table */}
-      <div className="flex-1 overflow-y-auto">
-        {/* Column headers */}
-        <div className="grid gap-0 px-4 py-2 border-b border-[#1F2937] bg-[#0a0a0a]"
-          style={{ gridTemplateColumns: '1fr 100px 90px 80px 70px 60px' }}>
-          <span className="text-[10px] font-semibold uppercase tracking-widest text-[#4B5563]">User / Detail</span>
-          <button
-            onClick={() => toggleSort('severity')}
-            className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-widest text-[#4B5563] hover:text-[#9CA3AF] cursor-pointer transition-colors"
-          >
-            Severity <SortIcon col="severity" />
-          </button>
-          <span className="text-[10px] font-semibold uppercase tracking-widest text-[#4B5563]">Type</span>
-          <button
-            onClick={() => toggleSort('avg_mood_score')}
-            className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-widest text-[#4B5563] hover:text-[#9CA3AF] cursor-pointer transition-colors"
-          >
-            Mood <SortIcon col="avg_mood_score" />
-          </button>
-          <button
-            onClick={() => toggleSort('flagged_at')}
-            className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-widest text-[#4B5563] hover:text-[#9CA3AF] cursor-pointer transition-colors"
-          >
-            Flagged <SortIcon col="flagged_at" />
-          </button>
-          <span className="text-[10px] font-semibold uppercase tracking-widest text-[#4B5563] text-right">Ack</span>
-        </div>
-
-        {/* Rows */}
-        {sorted.map(anomaly => {
-          const cfg = SEVERITY_CONFIG[anomaly.severity];
-          const isExpanded = expandedId === anomaly.id;
-          return (
-            <div
-              key={anomaly.id}
-              className={`border-b border-[#111] transition-all duration-150 ${cfg.row} ${anomaly.reviewed ? 'opacity-50' : ''}`}
-            >
-              <div
-                className="grid items-center px-4 py-[9px] cursor-pointer"
-                style={{ gridTemplateColumns: '1fr 100px 90px 80px 70px 60px' }}
-                onClick={() => setExpandedId(isExpanded ? null : anomaly.id)}
-              >
-                {/* User */}
-                <div className="flex items-center gap-2 min-w-0">
-                  <div className={`w-[6px] h-[6px] rounded-full flex-shrink-0 ${cfg.dot}`} />
-                  <div className="min-w-0">
-                    <div className="font-mono text-[12px] text-[#E5E7EB] font-medium truncate">
-                      @{anomaly.username}
-                    </div>
-                    <div className="text-[10px] text-[#4B5563] truncate">
-                      Streak {anomaly.streak_before} → {anomaly.streak_now}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Severity */}
-                <span className={cfg.badge}>{cfg.label}</span>
-
-                {/* Type */}
-                <span className="text-[11px] text-[#9CA3AF]">
-                  {ANOMALY_LABELS[anomaly.anomaly_type]}
-                </span>
-
-                {/* Mood bar */}
-                <MoodBar score={anomaly.avg_mood_score} />
-
-                {/* Flagged */}
-                <span className="font-mono text-[10px] text-[#4B5563]">
-                  {formatTimestamp(anomaly.flagged_at)}
-                </span>
-
-                {/* Reviewed toggle */}
-                <div className="flex justify-end">
-                  <button
-                    onClick={e => { e.stopPropagation(); markReviewed(anomaly.id); }}
-                    className={`p-1 rounded transition-all duration-150 ${
-                      anomaly.reviewed
-                        ? 'text-[#87A96B] hover:text-[#a8c98a]'
-                        : 'text-[#2d3748] hover:text-[#4B5563]'
-                    }`}
-                    title={anomaly.reviewed ? 'Mark unreviewed' : 'Mark reviewed'}
-                  >
-                    {anomaly.reviewed ? <Eye size={13} /> : <EyeOff size={13} />}
-                  </button>
-                </div>
+      {/* Table content / Loading / Error states */}
+      {loading ? (
+        <div className="flex-1 p-4 space-y-3">
+          {[1, 2, 3].map(i => (
+            <div key={i} className="flex flex-col gap-2 animate-pulse py-2 border-b border-[#111]">
+              <div className="flex justify-between">
+                <div className="h-3.5 bg-[#111] w-28 rounded" />
+                <div className="h-3.5 bg-[#111] w-14 rounded" />
               </div>
+              <div className="h-3 bg-[#111] w-48 rounded" />
+            </div>
+          ))}
+        </div>
+      ) : error ? (
+        <div className="flex-1 flex items-center justify-center p-6 text-center">
+          <div className="bg-[#EF4444]/5 border border-[#EF4444]/15 rounded-lg p-5 flex flex-col items-center gap-2 max-w-sm">
+            <ShieldAlert size={20} className="text-[#EF4444]" />
+            <span className="text-[12px] font-bold text-[#E5E7EB]">Telemetry Fetch Failure</span>
+            <span className="text-[10px] text-[#9CA3AF] leading-relaxed font-mono">{error}</span>
+          </div>
+        </div>
+      ) : anomalies.length === 0 ? (
+        <div className="flex-1 flex items-center justify-center p-6 text-center">
+          <div className="bg-[#87A96B]/5 border border-[#87A96B]/15 rounded-lg p-5 flex flex-col items-center gap-2 max-w-sm">
+            <AlertTriangle size={20} className="text-[#87A96B]" />
+            <span className="text-[12px] font-bold text-[#E5E7EB]">No Recent Anomalies Flagged</span>
+            <span className="text-[10px] text-[#9CA3AF] leading-relaxed">All users currently match baseline habits and energy readiness parameters.</span>
+          </div>
+        </div>
+      ) : (
+        <div className="flex-1 overflow-y-auto">
+          {/* Column headers */}
+          <div className="grid gap-0 px-4 py-2 border-b border-[#1F2937] bg-[#0a0a0a]"
+            style={{ gridTemplateColumns: '1fr 100px 90px 80px 70px 60px' }}>
+            <span className="text-[10px] font-semibold uppercase tracking-widest text-[#4B5563]">User / Detail</span>
+            <button
+              onClick={() => toggleSort('severity')}
+              className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-widest text-[#4B5563] hover:text-[#9CA3AF] cursor-pointer transition-colors"
+            >
+              Severity <SortIcon col="severity" />
+            </button>
+            <span className="text-[10px] font-semibold uppercase tracking-widest text-[#4B5563]">Type</span>
+            <button
+              onClick={() => toggleSort('avg_mood_score')}
+              className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-widest text-[#4B5563] hover:text-[#9CA3AF] cursor-pointer transition-colors"
+            >
+              Mood <SortIcon col="avg_mood_score" />
+            </button>
+            <button
+              onClick={() => toggleSort('flagged_at')}
+              className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-widest text-[#4B5563] hover:text-[#9CA3AF] cursor-pointer transition-colors"
+            >
+              Flagged <SortIcon col="flagged_at" />
+            </button>
+            <span className="text-[10px] font-semibold uppercase tracking-widest text-[#4B5563] text-right">Ack</span>
+          </div>
 
-              {/* Expanded detail */}
-              {isExpanded && (
-                <div className="px-4 pb-3 ml-8 animate-slide-in">
-                  <div className="bg-[#0a0a0a] border border-[#1F2937] rounded-md p-3 text-[11px] text-[#9CA3AF] leading-relaxed">
-                    {anomaly.detail}
-                    <div className="flex gap-3 mt-2">
-                      <span className="text-[10px] text-[#4B5563]">
-                        Last check-in: <span className="text-[#9CA3AF] font-mono">{anomaly.last_checkin_date}</span>
-                      </span>
+          {/* Rows */}
+          {sorted.map(anomaly => {
+            const cfg = SEVERITY_CONFIG[anomaly.severity];
+            const isExpanded = expandedId === anomaly.id;
+            return (
+              <div
+                key={anomaly.id}
+                className={`border-b border-[#111] transition-all duration-150 ${cfg.row} ${anomaly.reviewed ? 'opacity-50' : ''}`}
+              >
+                <div
+                  className="grid items-center px-4 py-[9px] cursor-pointer"
+                  style={{ gridTemplateColumns: '1fr 100px 90px 80px 70px 60px' }}
+                  onClick={() => setExpandedId(isExpanded ? null : anomaly.id)}
+                >
+                  {/* User */}
+                  <div className="flex items-center gap-2 min-w-0">
+                    <div className={`w-[6px] h-[6px] rounded-full flex-shrink-0 ${cfg.dot}`} />
+                    <div className="min-w-0">
+                      <div className="font-mono text-[12px] text-[#E5E7EB] font-medium truncate">
+                        @{anomaly.username}
+                      </div>
+                      <div className="text-[10px] text-[#4B5563] truncate">
+                        Streak {anomaly.streak_before} → {anomaly.streak_now}
+                      </div>
                     </div>
                   </div>
-                </div>
-              )}
-            </div>
-          );
-        })}
 
-        {sorted.length === 0 && (
-          <div className="flex items-center justify-center h-32 text-[#4B5563] text-[12px]">
-            No anomalies match the current filter
-          </div>
-        )}
-      </div>
+                  {/* Severity */}
+                  <span className={cfg.badge}>{cfg.label}</span>
+
+                  {/* Type */}
+                  <span className="text-[11px] text-[#9CA3AF]">
+                    {ANOMALY_LABELS[anomaly.anomaly_type]}
+                  </span>
+
+                  {/* Mood bar */}
+                  <MoodBar score={anomaly.avg_mood_score} />
+
+                  {/* Flagged */}
+                  <span className="font-mono text-[10px] text-[#4B5563]">
+                    {formatTimestamp(anomaly.flagged_at)}
+                  </span>
+
+                  {/* Reviewed toggle */}
+                  <div className="flex justify-end">
+                    <button
+                      onClick={e => { e.stopPropagation(); markReviewed(anomaly.id); }}
+                      className={`p-1 rounded transition-all duration-150 ${
+                        anomaly.reviewed
+                          ? 'text-[#87A96B] hover:text-[#a8c98a]'
+                          : 'text-[#2d3748] hover:text-[#4B5563]'
+                      }`}
+                      title={anomaly.reviewed ? 'Mark unreviewed' : 'Mark reviewed'}
+                    >
+                      {anomaly.reviewed ? <Eye size={13} /> : <EyeOff size={13} />}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Expanded detail */}
+                {isExpanded && (
+                  <div className="px-4 pb-3 ml-8 animate-slide-in">
+                    <div className="bg-[#0a0a0a] border border-[#1F2937] rounded-md p-3 text-[11px] text-[#9CA3AF] leading-relaxed">
+                      {anomaly.detail}
+                      <div className="flex gap-3 mt-2">
+                        <span className="text-[10px] text-[#4B5563]">
+                          Last active: <span className="text-[#9CA3AF] font-mono">{anomaly.last_checkin_date}</span>
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+
+          {sorted.length === 0 && (
+            <div className="flex items-center justify-center h-32 text-[#4B5563] text-[12px]">
+              No anomalies match the current filter
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

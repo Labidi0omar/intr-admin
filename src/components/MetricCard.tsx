@@ -9,6 +9,7 @@ interface MetricCardProps {
   icon: LucideIcon;
   accent?: 'sage' | 'blue' | 'amber' | 'purple' | 'red';
   mono?: boolean;
+  loading?: boolean;
 }
 
 const ACCENT_MAP = {
@@ -19,7 +20,22 @@ const ACCENT_MAP = {
   red:    { icon: 'text-[#EF4444]', ring: 'border-[#EF4444]/20 bg-[#EF4444]/8', glow: '0 0 10px rgba(239,68,68,0.12)' },
 };
 
-export default function MetricCard({ label, value, subValue, change, changeLabel, icon: Icon, accent = 'sage', mono = false }: MetricCardProps) {
+export default function MetricCard({ label, value, subValue, change, changeLabel, icon: Icon, accent = 'sage', mono = false, loading = false }: MetricCardProps) {
+  if (loading) {
+    return (
+      <div
+        className="card p-4 flex flex-col gap-3 justify-between animate-pulse cursor-default"
+        style={{ minHeight: 120 }}
+      >
+        <div className="flex items-center justify-between">
+          <div className="h-3 bg-[#111] rounded w-24" />
+          <div className="w-8 h-8 rounded-md bg-[#111] border border-[#1F2937]" />
+        </div>
+        <div className="h-6 bg-[#111] rounded w-16" />
+        <div className="h-3 bg-[#111] rounded w-32" />
+      </div>
+    );
+  }
   const a = ACCENT_MAP[accent];
   const isPositive = change !== undefined && change >= 0;
   const isNegative = change !== undefined && change < 0;

@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import {
-  LayoutDashboard, Users, Dumbbell, CreditCard, Server, AlertTriangle,
+  LayoutDashboard, Users, Dumbbell, CreditCard, Server, AlertTriangle, LogOut,
 } from 'lucide-react';
 import Sidebar, { type NavItem } from './components/Sidebar';
 import InfrastructureFooter from './components/InfrastructureFooter';
@@ -10,6 +10,8 @@ import ContentWorkoutPage from './pages/ContentWorkoutPage';
 import SubscriptionRevenuePage from './pages/SubscriptionRevenuePage';
 import SystemHealthPage from './pages/SystemHealthPage';
 import { SELF_AWARENESS_ANOMALIES } from './data/mockData';
+import AuthGuard from './components/AuthGuard';
+import { supabase } from './utils/supabaseClient';
 
 type ViewId = 'overview' | 'users' | 'content' | 'subscription' | 'system';
 
@@ -52,10 +54,11 @@ export default function App() {
   const title = PAGE_TITLES[activeView];
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', background: '#000', overflow: 'hidden' }}>
+    <AuthGuard>
+      <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', background: '#000', overflow: 'hidden' }}>
 
-      {/* Body: Sidebar + Main */}
-      <div style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>
+        {/* Body: Sidebar + Main */}
+        <div style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>
 
         {/* Sidebar */}
         <Sidebar
@@ -109,6 +112,14 @@ export default function App() {
                   <div className="text-[9px] text-[#4B5563]">Service Role</div>
                 </div>
               </div>
+              {/* Disconnect Button */}
+              <button
+                onClick={() => supabase.auth.signOut()}
+                className="flex items-center justify-center p-1.5 rounded border border-[#1F2937] hover:border-[#EF4444]/40 hover:bg-[#EF4444]/5 text-[#4B5563] hover:text-[#EF4444] transition-all cursor-pointer"
+                title="Disconnect Admin Session"
+              >
+                <LogOut size={13} />
+              </button>
             </div>
           </header>
 
@@ -122,10 +133,10 @@ export default function App() {
           </main>
         </div>
       </div>
-
-      {/* Footer */}
-      <InfrastructureFooter />
-    </div>
+        {/* Footer */}
+        <InfrastructureFooter />
+      </div>
+    </AuthGuard>
   );
 }
 
