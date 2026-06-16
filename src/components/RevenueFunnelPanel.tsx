@@ -1,6 +1,10 @@
-import { DollarSign, TrendingDown, Users } from 'lucide-react';
+import { useState, useEffect } from 'react';
+import { DollarSign, Users, Info } from 'lucide-react';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell } from 'recharts';
-import { SUBSCRIPTION_FUNNEL, CHURN_BREAKDOWN, MRR_TREND, REVENUE_STATS } from '../data/mockData';
+import {
+  fetchProfiles, fetchEvents, distinctUsersByEvent, weeklyEventSeries,
+  ESTIMATED_MONTHLY_PRICE_USD, errMessage,
+} from '../utils/adminQueries';
 
 const CustomTooltip = ({ active, payload, label }: {
   active?: boolean;
@@ -13,7 +17,7 @@ const CustomTooltip = ({ active, payload, label }: {
       <p className="text-[11px] font-mono text-[#4B5563] mb-1">{label}</p>
       {payload.map(p => (
         <div key={p.name} className="flex items-center gap-2">
-          <span className="text-[12px] font-semibold text-[#87A96B]">{p.value}{p.name === 'users' ? '' : ''}</span>
+          <span className="text-[12px] font-semibold text-[#87A96B]">{p.value}</span>
           <span className="text-[10px] text-[#4B5563]">{p.name}</span>
         </div>
       ))}
@@ -21,8 +25,67 @@ const CustomTooltip = ({ active, payload, label }: {
   );
 };
 
+interface FunnelStage { stage: string; count: number; pct: number; }
+interface FunnelData {
+  mrrEst: number;
+  proUsers: number;
+  paywallViews: number;
+  cvr: number;
+  funnel: FunnelStage[];
+  trend: Array<{ week: string; count: number }>;
+}
+
+const EMPTY: FunnelData = { mrrEst: 0, proUsers: 0, paywallViews: 0, cvr: 0, funnel: [], trend: [] };
+
 export default function RevenueFunnelPanel() {
-  const maxFunnelCount = SUBSCRIPTION_FUNNEL[0].count;
+  const [data, setData] = useState<FunnelData>(EMPTY);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        setLoading(true);
+        setError(null);
+        const [profiles, events] = await Promise.all([fetchProfiles(), fetchEvents()]);
+        if (!active) return;
+
+        const byEvent = distinctUsersByEvent(events);
+        const registered = profiles.length;
+        const onboarded = profiles.filter(p => p.onboarding_complete === true).length;
+        const workout = byEvent.get('workout_completed')?.size ?? 0;
+        const paywallViews = byEvent.get('paywall_shown')?.size ?? 0;
+        const proUsers = byEvent.get('subscription_started')?.size ?? 0;
+
+        const pct = (n: number) => (registered > 0 ? parseFloat(((n / registered) * 100).toFixed(1)) : 0);
+        const funnel: FunnelStage[] = [
+          { stage: 'Registered', count: registered, pct: 100 },
+          { stage: 'Onboarded', count: onboarded, pct: pct(onboarded) },
+          { stage: 'Workout Completed', count: workout, pct: pct(workout) },
+          { stage: 'Paywall Shown', count: paywallViews, pct: pct(paywallViews) },
+          { stage: 'Pro Converted', count: proUsers, pct: pct(proUsers) },
+        ];
+
+        setData({
+          mrrEst: parseFloat((proUsers * ESTIMATED_MONTHLY_PRICE_USD).toFixed(2)),
+          proUsers,
+          paywallViews,
+          cvr: paywallViews > 0 ? parseFloat(((proUsers / paywallViews) * 100).toFixed(1)) : 0,
+          funnel,
+          trend: weeklyEventSeries(events, 'subscription_started', 12),
+        });
+      } catch (err) {
+        if (active) setError(errMessage(err, 'Failed to load revenue funnel.'));
+      } finally {
+        if (active) setLoading(false);
+      }
+    })();
+    return () => { active = false; };
+  }, []);
+
+  const maxFunnelCount = data.funnel[0]?.count || 1;
+  const hasTrend = data.trend.some(t => t.count > 0);
 
   return (
     <div className="card flex flex-col" style={{ height: '100%' }}>
@@ -31,45 +94,46 @@ export default function RevenueFunnelPanel() {
         <div className="flex items-center gap-2">
           <DollarSign size={14} className="text-[#87A96B]" />
           <span className="text-[13px] font-semibold text-[#E5E7EB] tracking-wide">
-            Subscription Funnel & Churn
+            Subscription Funnel
           </span>
+          <span className="badge badge-amber text-[9px] px-1.5 py-0.5 ml-1">ESTIMATE</span>
         </div>
         <div className="flex items-center gap-3">
           <div className="text-right">
             <div className="font-mono text-[14px] font-bold text-[#87A96B]">
-              ${REVENUE_STATS.mrr_usd.toLocaleString('en-US', { minimumFractionDigits: 0 })}
+              ${data.mrrEst.toLocaleString('en-US', { minimumFractionDigits: 0 })}
             </div>
-            <div className="text-[10px] text-[#4B5563]">MRR</div>
+            <div className="text-[10px] text-[#4B5563]">Est. MRR</div>
           </div>
         </div>
       </div>
 
       <div className="flex-1 overflow-y-auto p-4 space-y-5">
 
-        {/* MRR Trend Sparkline */}
+        {/* New Pro signups sparkline */}
         <div>
           <div className="flex items-center justify-between mb-2">
-            <span className="text-[11px] text-[#4B5563] font-medium uppercase tracking-widest">MRR Trend (12w)</span>
-            <span className={`text-[11px] font-semibold ${REVENUE_STATS.mrr_change_pct > 0 ? 'text-[#87A96B]' : 'text-[#EF4444]'}`}>
-              +{REVENUE_STATS.mrr_change_pct}% MoM
-            </span>
+            <span className="text-[11px] text-[#4B5563] font-medium uppercase tracking-widest">New Pro Signups (12w, est)</span>
           </div>
           <div style={{ height: 64 }}>
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={MRR_TREND} margin={{ top: 0, right: 0, left: -28, bottom: 0 }}>
-                <XAxis dataKey="week" hide />
-                <YAxis hide domain={['dataMin - 200', 'dataMax + 200']} />
-                <Tooltip content={<CustomTooltip />} cursor={false} />
-                <Bar dataKey="mrr" name="MRR $" radius={[2, 2, 0, 0]}>
-                  {MRR_TREND.map((_, i) => (
-                    <Cell
-                      key={i}
-                      fill={i === MRR_TREND.length - 1 ? '#87A96B' : 'rgba(135,169,107,0.3)'}
-                    />
-                  ))}
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
+            {hasTrend ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={data.trend} margin={{ top: 0, right: 0, left: -28, bottom: 0 }}>
+                  <XAxis dataKey="week" hide />
+                  <YAxis hide allowDecimals={false} />
+                  <Tooltip content={<CustomTooltip />} cursor={false} />
+                  <Bar dataKey="count" name="new subs" radius={[2, 2, 0, 0]}>
+                    {data.trend.map((_, i) => (
+                      <Cell key={i} fill={i === data.trend.length - 1 ? '#87A96B' : 'rgba(135,169,107,0.3)'} />
+                    ))}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            ) : (
+              <div className="h-full flex items-center justify-center text-[10px] text-[#4B5563]">
+                {loading ? 'Loading…' : 'No subscription_started events recorded'}
+              </div>
+            )}
           </div>
         </div>
 
@@ -80,7 +144,7 @@ export default function RevenueFunnelPanel() {
             <span className="text-[11px] text-[#4B5563] font-medium uppercase tracking-widest">Conversion Funnel</span>
           </div>
           <div className="space-y-[6px]">
-            {SUBSCRIPTION_FUNNEL.map((stage, i) => {
+            {data.funnel.map((stage, i) => {
               const barW = (stage.count / maxFunnelCount) * 100;
               const isTop = i === 0;
               const isPro = stage.stage === 'Pro Converted';
@@ -117,51 +181,32 @@ export default function RevenueFunnelPanel() {
         {/* Divider */}
         <div className="border-t border-[#1F2937]" />
 
-        {/* Churn breakdown */}
-        <div>
-          <div className="flex items-center gap-2 mb-3">
-            <TrendingDown size={11} className="text-[#EF4444]" />
-            <span className="text-[11px] text-[#4B5563] font-medium uppercase tracking-widest">
-              Cancellation Reasons
-            </span>
-            <span className="badge badge-red ml-auto">
-              {REVENUE_STATS.churned_this_month} this month
-            </span>
-          </div>
-          <div className="space-y-[6px]">
-            {CHURN_BREAKDOWN.map(item => (
-              <div key={item.reason} className="flex items-center gap-3">
-                <span className="text-[11px] text-[#9CA3AF] w-28 flex-shrink-0">{item.reason}</span>
-                <div className="flex-1 h-[3px] bg-[#111] rounded-full overflow-hidden">
-                  <div
-                    className="h-full rounded-full"
-                    style={{
-                      width: `${item.pct}%`,
-                      background: 'rgba(239,68,68,0.35)',
-                    }}
-                  />
-                </div>
-                <span className="font-mono text-[10px] text-[#4B5563] w-8 text-right">{item.pct}%</span>
-              </div>
-            ))}
-          </div>
+        {/* Estimate disclaimer (no billing/cancellation source) */}
+        <div className="flex items-start gap-2 bg-[#F59E0B]/[0.04] border border-[#F59E0B]/15 rounded-md p-3">
+          <Info size={13} className="text-[#F59E0B] mt-[1px] flex-shrink-0" />
+          <span className="text-[10px] text-[#9CA3AF] leading-relaxed">
+            Revenue figures are <span className="text-[#FCD34D] font-medium">estimates</span> derived from analytics
+            events (<span className="font-mono">subscription_started</span>, <span className="font-mono">paywall_shown</span>)
+            at an assumed ${ESTIMATED_MONTHLY_PRICE_USD}/mo. There is no billing table, so churn, cancellations and true
+            MRR are not available.
+          </span>
         </div>
 
         {/* KPIs row */}
         <div className="grid grid-cols-3 gap-2">
           {[
-            { label: 'ARPU', value: `$${REVENUE_STATS.arpu_usd}` },
-            { label: 'LTV Est.', value: `$${REVENUE_STATS.ltv_estimated}` },
-            { label: 'Churn %', value: `${REVENUE_STATS.churn_rate_pct}%`, danger: true },
+            { label: 'Pro Users', value: data.proUsers.toLocaleString() },
+            { label: 'Paywall Views', value: data.paywallViews.toLocaleString() },
+            { label: 'Paywall→Pro', value: `${data.cvr}%` },
           ].map(k => (
             <div key={k.label} className="bg-[#0a0a0a] border border-[#1F2937] rounded-md px-3 py-2 text-center">
-              <div className={`font-mono text-[13px] font-bold ${k.danger ? 'text-[#FCA5A5]' : 'text-[#E5E7EB]'}`}>
-                {k.value}
-              </div>
+              <div className="font-mono text-[13px] font-bold text-[#E5E7EB]">{k.value}</div>
               <div className="text-[10px] text-[#4B5563] mt-[2px]">{k.label}</div>
             </div>
           ))}
         </div>
+
+        {error && <div className="text-[10px] text-[#FCA5A5] font-mono">{error}</div>}
       </div>
     </div>
   );

@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import {
-  LayoutDashboard, Users, Dumbbell, CreditCard, Server, AlertTriangle, LogOut,
+  LayoutDashboard, Users, Dumbbell, CreditCard, Server, LogOut,
 } from 'lucide-react';
 import Sidebar, { type NavItem } from './components/Sidebar';
 import InfrastructureFooter from './components/InfrastructureFooter';
@@ -9,20 +9,17 @@ import UserAnalyticsPage from './pages/UserAnalyticsPage';
 import ContentWorkoutPage from './pages/ContentWorkoutPage';
 import SubscriptionRevenuePage from './pages/SubscriptionRevenuePage';
 import SystemHealthPage from './pages/SystemHealthPage';
-import { SELF_AWARENESS_ANOMALIES } from './data/mockData';
 import AuthGuard from './components/AuthGuard';
 import { supabase } from './utils/supabaseClient';
 
 type ViewId = 'overview' | 'users' | 'content' | 'subscription' | 'system';
 
-const unreviewed = SELF_AWARENESS_ANOMALIES.filter(a => a.severity === 'critical' && !a.reviewed).length;
-
 const NAV_ITEMS: NavItem[] = [
   { id: 'overview',     label: 'Overview',              icon: LayoutDashboard },
   { id: 'users',        label: 'User Analytics',         icon: Users           },
   { id: 'content',      label: 'Content & Workouts',     icon: Dumbbell        },
-  { id: 'subscription', label: 'Subscription & Revenue', icon: CreditCard,  badge: 0 },
-  { id: 'system',       label: 'System Health',          icon: Server,      badge: 0 },
+  { id: 'subscription', label: 'Subscription & Revenue', icon: CreditCard      },
+  { id: 'system',       label: 'System Health',          icon: Server          },
 ];
 
 const PAGE_TITLES: Record<ViewId, string> = {
@@ -44,12 +41,6 @@ const PAGE_MAP: Record<ViewId, React.ComponentType> = {
 export default function App() {
   const [activeView, setActiveView] = useState<ViewId>('overview');
 
-  const navItems = NAV_ITEMS.map(item =>
-    item.id === 'overview'
-      ? { ...item, badge: unreviewed > 0 ? unreviewed : undefined }
-      : item
-  );
-
   const ActivePage = PAGE_MAP[activeView];
   const title = PAGE_TITLES[activeView];
 
@@ -62,7 +53,7 @@ export default function App() {
 
         {/* Sidebar */}
         <Sidebar
-          navItems={navItems}
+          navItems={NAV_ITEMS}
           activeView={activeView}
           onNavigate={id => setActiveView(id as ViewId)}
         />
@@ -85,12 +76,6 @@ export default function App() {
           >
             <div className="flex items-center gap-3">
               <h1 className="text-[14px] font-semibold text-[#E5E7EB] tracking-tight">{title}</h1>
-              {unreviewed > 0 && activeView === 'overview' && (
-                <div className="flex items-center gap-1.5 badge badge-red">
-                  <AlertTriangle size={10} />
-                  {unreviewed} anomalies need review
-                </div>
-              )}
             </div>
             <div className="flex items-center gap-4">
               {/* Live clock */}
@@ -109,7 +94,7 @@ export default function App() {
                 </div>
                 <div>
                   <div className="text-[11px] font-medium text-[#E5E7EB]">Admin</div>
-                  <div className="text-[9px] text-[#4B5563]">Service Role</div>
+                  <div className="text-[9px] text-[#4B5563]">Read-only · RLS</div>
                 </div>
               </div>
               {/* Disconnect Button */}

@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { INFRASTRUCTURE_PINGS, type ServicePing } from '../data/mockData';
+import { SAMPLE_INFRASTRUCTURE_PINGS, type ServicePing } from '../utils/sampleInfra';
 
 const STATUS_CONFIG = {
   operational: { dot: 'bg-[#87A96B]', text: 'text-[#87A96B]', label: 'Operational', pulse: true },
@@ -26,7 +26,7 @@ function PingItem({ ping }: { ping: ServicePing }) {
 }
 
 export default function InfrastructureFooter() {
-  const [pings, setPings] = useState<ServicePing[]>(INFRASTRUCTURE_PINGS);
+  const [pings, setPings] = useState<ServicePing[]>(SAMPLE_INFRASTRUCTURE_PINGS);
   const [lastUpdate, setLastUpdate] = useState(new Date());
 
   // Simulate latency jitter every 8s
@@ -78,7 +78,8 @@ export default function InfrastructureFooter() {
       </div>
 
       {/* Timestamp */}
-      <div className="flex-shrink-0 border-l border-[#1F2937] pl-4">
+      <div className="flex-shrink-0 border-l border-[#1F2937] pl-4 flex items-center gap-2">
+        <span className="badge badge-amber text-[9px] px-1.5 py-0.5">SAMPLE</span>
         <span className="font-mono text-[10px] text-[#4B5563]">
           Pinged {ts}
         </span>

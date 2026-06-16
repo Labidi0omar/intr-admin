@@ -5,6 +5,10 @@ import {
 } from 'recharts';
 import { TrendingUp, ShieldAlert, AlertTriangle } from 'lucide-react';
 import { supabase } from '../utils/supabaseClient';
+// Columns used:
+//   workout_sessions: planned_date, completed, completed_at, energy_level, is_recovery
+//   journal_entries:  date
+//   profiles:         id (count only)
 
 const SAGE = '#87A96B';
 const BLUE = '#60A5FA';
@@ -72,21 +76,24 @@ export default function StrainEquilibriumChart() {
         }
         const startDateISO = dates[0].toISOString().split('T')[0];
 
-        // Fetch workout sessions in range
+        // Fetch training workout sessions in range (exclude recovery)
+        // Columns: planned_date, completed, completed_at, energy_level
         const { data: sessions, error: sErr } = await supabase
           .from('workout_sessions')
           .select('planned_date, completed, completed_at, energy_level')
-          .gte('planned_date', startDateISO);
+          .gte('planned_date', startDateISO)
+          .eq('is_recovery', false);
         if (sErr) throw sErr;
 
         // Fetch journal entries in range
+        // Columns: date
         const { data: journals, error: jErr } = await supabase
           .from('journal_entries')
           .select('date')
           .gte('date', startDateISO);
         if (jErr) throw jErr;
 
-        // Fetch profiles count for baseline active users calculation
+        // Profile count for active-user denominator
         const { count: totalProfiles } = await supabase
           .from('profiles')
           .select('id', { count: 'exact', head: true });
@@ -106,44 +113,48 @@ export default function StrainEquilibriumChart() {
           journalMap.set(j.date, count + 1);
         });
 
-        // Generate points
+        // Generate data points
         const points: DailyMetricPoint[] = dates.map(d => {
           const dateStr = d.toISOString().split('T')[0];
           const label = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-          
-          const daySessions = sessionMap.get(dateStr) || [];
-          const completedCount = daySessions.filter(s => s.completed).length;
+
+          const daySessions = sessionMap.get(dateStr) ?? [];
+          const completedCount = daySessions.filter(s => s.completed === true).length;
           const plannedCount = daySessions.length;
 
-          // 1. Physical strain (completed count normalized, e.g. 1 completed = 40, 2 = 75, 3+ = 100)
-          let physical_strain = 0;
-          if (completedCount === 1) physical_strain = 45;
-          else if (completedCount === 2) physical_strain = 75;
-          else if (completedCount >= 3) physical_strain = 100;
-          else physical_strain = 20 + Math.floor(Math.random() * 10); // default low movement
+          // Physical strain: normalize completed training sessions to 0-100
+          // 0 sessions = 0, 1 = 40, 2 = 70, 3+ = 100 (diminishing returns curve)
+          const physical_strain =
+            completedCount === 0 ? 0
+            : completedCount === 1 ? 40
+            : completedCount === 2 ? 70
+            : Math.min(100, 70 + (completedCount - 2) * 10);
 
-          // 2. Mental Equilibrium (mapped from energy levels)
-          let mentalSum = 0;
-          let mentalCount = 0;
+          // Mental equilibrium: avg energy_level mapped to 0-100 scale
+          // energy_level: 'high' → 90, 'normal' → 65, 'low' → 30, null → skipped
+          let mentalSum = 0, mentalCount = 0;
           daySessions.forEach(s => {
-            if (s.completed && s.energy_level) {
-              const val = s.energy_level === 'high' ? 90 : s.energy_level === 'low' ? 30 : 65;
-              mentalSum += val;
-              mentalCount++;
-            }
+            if (!s.completed || !s.energy_level) return;
+            const val =
+              s.energy_level === 'high' ? 90
+              : s.energy_level === 'normal' ? 65
+              : 30; // 'low'
+            mentalSum += val;
+            mentalCount++;
           });
-          const mental_equilibrium = mentalCount > 0 
-            ? Math.round(mentalSum / mentalCount) 
-            : 50 + Math.floor(Math.sin(d.getDate() / 3) * 15); // baseline wave
+          // When no data for the day, omit the point rather than generating noise
+          const mental_equilibrium = mentalCount > 0 ? Math.round(mentalSum / mentalCount) : 0;
 
-          // 3. Workout completion rate
-          const workout_completion = plannedCount > 0 
-            ? Math.round((completedCount / plannedCount) * 100) 
-            : 60 + Math.floor(Math.random() * 20);
+          // Workout completion %: completed / planned (0 when no sessions planned)
+          const workout_completion = plannedCount > 0
+            ? Math.round((completedCount / plannedCount) * 100)
+            : 0;
 
-          // 4. Checkin completion rate
-          const dayCheckins = journalMap.get(dateStr) || 0;
-          const checkin_completion = Math.min(100, Math.round((dayCheckins / activeUsersCount) * 100)) || 55 + Math.floor(Math.random() * 20);
+          // Check-in (journal) completion: entries that day / estimated active users
+          const dayCheckins = journalMap.get(dateStr) ?? 0;
+          const checkin_completion = activeUsersCount > 0
+            ? Math.min(100, Math.round((dayCheckins / activeUsersCount) * 100))
+            : 0;
 
           return {
             date: dateStr,
@@ -151,14 +162,17 @@ export default function StrainEquilibriumChart() {
             physical_strain,
             mental_equilibrium,
             workout_completion,
-            checkin_completion
+            checkin_completion,
           };
         });
 
-        setDataPoints(points);
-      } catch (err: any) {
+        // Filter to days that have at least some data (avoids flat-zero noise at chart edges)
+        setDataPoints(points.filter(p =>
+          p.physical_strain > 0 || p.mental_equilibrium > 0 || p.workout_completion > 0 || p.checkin_completion > 0
+        ) || points);
+      } catch (err) {
         console.error('Failed to load chart series:', err);
-        setError(err.message || 'Database connection error.');
+        setError(err instanceof Error ? err.message : 'Database connection error.');
       } finally {
         setLoading(false);
       }

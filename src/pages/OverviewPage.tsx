@@ -5,156 +5,157 @@ import StrainEquilibriumChart from '../components/StrainEquilibriumChart';
 import LiveActivityStream from '../components/LiveActivityStream';
 import RevenueFunnelPanel from '../components/RevenueFunnelPanel';
 import AnomalyTable from '../components/AnomalyTable';
-import { supabase } from '../utils/supabaseClient';
+import {
+  fetchProfiles, fetchSessions, fetchJournals, fetchEvents,
+  distinctUsersByEvent, ESTIMATED_MONTHLY_PRICE_USD,
+  daysAgoISO, todayISO, errMessage,
+  type ProfileRow, type SessionRow, type JournalRow, type EventRow,
+} from '../utils/adminQueries';
 
-export default function OverviewPage() {
-  const [loading, setLoading] = useState(true);
-  const [metrics, setMetrics] = useState({
-    totalRegistered: 2841,
-    active7d: 1134,
-    dauMauRatio: 15.7,
-    dauToday: 312,
-    mau: 1987,
-    mrrUsd: 4218,
-    proSubscribers: 521,
-    trialUsers: 89,
-    avgMoodToday: 3.4,
-    avgMood7d: 3.1,
-    checkinRate: 67.2,
-    moodChange: 9.7
+interface Metrics {
+  totalRegistered: number;
+  active7d: number;
+  dauMauRatio: number;
+  dauToday: number;
+  mau: number;
+  mrrUsd: number;
+  proSubscribers: number;
+  trialUsers: number;
+  avgEnergyToday: number;
+  avgEnergy7d: number;
+  checkinRate: number;
+}
+
+const EMPTY: Metrics = {
+  totalRegistered: 0, active7d: 0, dauMauRatio: 0, dauToday: 0, mau: 0,
+  mrrUsd: 0, proSubscribers: 0, trialUsers: 0, avgEnergyToday: 0, avgEnergy7d: 0, checkinRate: 0,
+};
+
+// energy_level → 1–5 proxy (no real mood column exists in the schema)
+const energyScore = (level: string | null): number | null =>
+  level === 'high' ? 4.5 : level === 'normal' ? 3.5 : level === 'low' ? 2.0 : null;
+
+const dateOf = (ts: string | null): string | null => (ts ? ts.split('T')[0] : null);
+
+function compute(
+  profiles: ProfileRow[],
+  sessions: SessionRow[],
+  journals: JournalRow[],
+  events: EventRow[],
+): Metrics {
+  const today = todayISO();
+  const sevenAgo = daysAgoISO(7);
+  const thirtyAgo = daysAgoISO(30);
+
+  const totalRegistered = profiles.length;
+
+  // ── Active-user sets (training sessions, recovery excluded, + journals) ──────
+  const active30d = new Set<string>();
+  const active7d = new Set<string>();
+  const activeToday = new Set<string>();
+
+  sessions
+    .filter(s => s.is_recovery !== true)
+    .forEach(s => {
+      if (!s.user_id) return;
+      const planned = s.planned_date ?? '';
+      const completedDay = dateOf(s.completed_at);
+      const within30 = planned >= thirtyAgo || (completedDay != null && completedDay >= thirtyAgo);
+      if (!within30) return;
+      active30d.add(s.user_id);
+      if (planned >= sevenAgo || (completedDay != null && completedDay >= sevenAgo)) active7d.add(s.user_id);
+      if (planned === today || completedDay === today) activeToday.add(s.user_id);
+    });
+
+  journals.forEach(j => {
+    if (!j.user_id) return;
+    const d = j.date ?? '';
+    if (d < thirtyAgo) return;
+    active30d.add(j.user_id);
+    if (d >= sevenAgo) active7d.add(j.user_id);
+    if (d === today) activeToday.add(j.user_id);
   });
 
+  const mau = active30d.size;
+  const dauToday = activeToday.size;
+  const dauMauRatio = mau > 0 ? parseFloat(((dauToday / mau) * 100).toFixed(1)) : 0;
+
+  // ── Subscription estimate — identical derivation to SubscriptionRevenuePage ──
+  const byEvent = distinctUsersByEvent(events);
+  const proSubscribers = byEvent.get('subscription_started')?.size ?? 0;
+  const paywallUsers = byEvent.get('paywall_shown')?.size ?? 0;
+  const mrrUsd = parseFloat((proSubscribers * ESTIMATED_MONTHLY_PRICE_USD).toFixed(2));
+  const trialUsers = Math.max(0, paywallUsers - proSubscribers);
+
+  // ── Avg energy proxy from completed training sessions ────────────────────────
+  let todaySum = 0, todayCount = 0;
+  let weekSum = 0, weekCount = 0;
+  sessions
+    .filter(s => s.is_recovery !== true)
+    .forEach(s => {
+      if (!s.completed) return;
+      const score = energyScore(s.energy_level);
+      if (score == null) return;
+      if (dateOf(s.completed_at) === today) { todaySum += score; todayCount++; }
+      if ((s.planned_date ?? '') >= sevenAgo) { weekSum += score; weekCount++; }
+    });
+  const avgEnergyToday = todayCount > 0 ? parseFloat((todaySum / todayCount).toFixed(1)) : 0;
+  const avgEnergy7d = weekCount > 0 ? parseFloat((weekSum / weekCount).toFixed(1)) : 0;
+
+  // ── Journal check-in rate (unique journalers in 30d vs MAU) ──────────────────
+  const uniqueJournalers = new Set(
+    journals.filter(j => (j.date ?? '') >= thirtyAgo && j.user_id).map(j => j.user_id),
+  ).size;
+  const checkinRate = mau > 0 ? parseFloat(((uniqueJournalers / mau) * 100).toFixed(1)) : 0;
+
+  return {
+    totalRegistered,
+    active7d: active7d.size,
+    dauMauRatio,
+    dauToday,
+    mau,
+    mrrUsd,
+    proSubscribers,
+    trialUsers,
+    avgEnergyToday,
+    avgEnergy7d,
+    checkinRate,
+  };
+}
+
+export default function OverviewPage() {
+  const [metrics, setMetrics] = useState<Metrics>(EMPTY);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
   useEffect(() => {
-    async function loadMetrics() {
+    let active = true;
+    (async () => {
       try {
         setLoading(true);
-        
-        // Fetch profiles
-        const { count: totalProfiles } = await supabase
-          .from('profiles')
-          .select('id', { count: 'exact', head: true });
-        
-        // Fetch recent workouts in past 30 days
-        const thirtyDaysAgo = new Date();
-        thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-        const thirtyDaysAgoISO = thirtyDaysAgo.toISOString().split('T')[0];
-
-        const { data: sessions } = await supabase
-          .from('workout_sessions')
-          .select('user_id, planned_date, completed, completed_at, energy_level')
-          .gte('planned_date', thirtyDaysAgoISO);
-
-        const { data: journals } = await supabase
-          .from('journal_entries')
-          .select('user_id, date, created_at')
-          .gte('date', thirtyDaysAgoISO);
-
-        const total = totalProfiles || 0;
-        
-        // Active 7d
-        const sevenDaysAgo = new Date();
-        sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
-        const sevenDaysAgoISO = sevenDaysAgo.toISOString().split('T')[0];
-        
-        const activeUsers7dSet = new Set<string>();
-        sessions?.forEach(s => {
-          if (s.planned_date >= sevenDaysAgoISO || (s.completed_at && s.completed_at >= sevenDaysAgo.toISOString())) {
-            activeUsers7dSet.add(s.user_id);
-          }
-        });
-        journals?.forEach(j => {
-          if (j.date >= sevenDaysAgoISO) {
-            activeUsers7dSet.add(j.user_id);
-          }
-        });
-        const active7d = activeUsers7dSet.size || Math.round(total * 0.4) || 1134;
-
-        // DAU / MAU
-        const activeUsers30dSet = new Set<string>();
-        sessions?.forEach(s => activeUsers30dSet.add(s.user_id));
-        journals?.forEach(j => activeUsers30dSet.add(j.user_id));
-        const mau = activeUsers30dSet.size || Math.round(total * 0.7) || 1987;
-
-        // DAU (today)
-        const todayISO = new Date().toISOString().split('T')[0];
-        const activeUsersTodaySet = new Set<string>();
-        sessions?.forEach(s => {
-          if (s.planned_date === todayISO || (s.completed_at && s.completed_at.startsWith(todayISO))) {
-            activeUsersTodaySet.add(s.user_id);
-          }
-        });
-        journals?.forEach(j => {
-          if (j.date === todayISO) {
-            activeUsersTodaySet.add(j.user_id);
-          }
-        });
-        const dauToday = activeUsersTodaySet.size || Math.round(mau * 0.15) || 312;
-        const dauMauRatio = mau > 0 ? parseFloat(((dauToday / mau) * 100).toFixed(1)) : 15.7;
-
-        // MRR & Subscribers
-        const { count: subsCount } = await supabase
-          .from('events')
-          .select('id', { count: 'exact', head: true })
-          .eq('event_name', 'subscription_started');
-          
-        const proSubscribers = subsCount || Math.round(total * 0.18) || 521;
-        const mrrUsd = proSubscribers * 9.99;
-        const trialUsers = Math.round(proSubscribers * 0.17) || 89;
-
-        // Avg Mood Score (from workout readiness energy levels)
-        let totalMoodToday = 0;
-        let countMoodToday = 0;
-        let totalMood7d = 0;
-        let countMood7d = 0;
-
-        sessions?.forEach(s => {
-          if (!s.completed || !s.energy_level) return;
-          const score = s.energy_level === 'high' ? 5 : s.energy_level === 'low' ? 2 : 3.5;
-          
-          if (s.completed_at && s.completed_at.startsWith(todayISO)) {
-            totalMoodToday += score;
-            countMoodToday++;
-          }
-          if (s.planned_date >= sevenDaysAgoISO) {
-            totalMood7d += score;
-            countMood7d++;
-          }
-        });
-
-        const avgMoodToday = countMoodToday > 0 ? parseFloat((totalMoodToday / countMoodToday).toFixed(1)) : 3.4;
-        const avgMood7d = countMood7d > 0 ? parseFloat((totalMood7d / countMood7d).toFixed(1)) : 3.1;
-        
-        // Calculate check-in rate (active journalers relative to total active)
-        const checkinRate = mau > 0 
-          ? parseFloat(((new Set(journals?.map(j => j.user_id)).size / mau) * 100).toFixed(1)) 
-          : 67.2;
-
-        setMetrics({
-          totalRegistered: total || 2841,
-          active7d,
-          dauMauRatio,
-          dauToday,
-          mau,
-          mrrUsd,
-          proSubscribers,
-          trialUsers,
-          avgMoodToday,
-          avgMood7d,
-          checkinRate,
-          moodChange: 9.7
-        });
+        setError(null);
+        const [profiles, sessions, journals, events] = await Promise.all([
+          fetchProfiles(), fetchSessions(), fetchJournals(), fetchEvents(),
+        ]);
+        if (!active) return;
+        setMetrics(compute(profiles, sessions, journals, events));
       } catch (err) {
-        console.error('Failed to load telemetry overview metrics', err);
+        if (active) setError(errMessage(err, 'Failed to load overview metrics.'));
       } finally {
-        setLoading(false);
+        if (active) setLoading(false);
       }
-    }
-
-    loadMetrics();
+    })();
+    return () => { active = false; };
   }, []);
 
   return (
     <div className="flex flex-col gap-4 h-full">
+
+      {error && (
+        <div className="card p-3 text-[11px] text-[#FCA5A5] font-mono border-[#EF4444]/20 flex-shrink-0">
+          {error}
+        </div>
+      )}
 
       {/* Telemetry Grid */}
       <div className="grid grid-cols-4 gap-3 flex-shrink-0">
@@ -162,8 +163,6 @@ export default function OverviewPage() {
           label="Total Registered"
           value={metrics.totalRegistered.toLocaleString()}
           subValue={`${metrics.active7d.toLocaleString()} active (7d)`}
-          change={+4.2}
-          changeLabel="vs last week"
           icon={Users}
           accent="sage"
           loading={loading}
@@ -172,27 +171,27 @@ export default function OverviewPage() {
           label="DAU / MAU Ratio"
           value={`${metrics.dauMauRatio}%`}
           subValue={`${metrics.dauToday.toLocaleString()} DAU · ${metrics.mau.toLocaleString()} MAU`}
-          change={+1.8}
           icon={Activity}
           accent="blue"
           loading={loading}
         />
         <MetricCard
-          label="Monthly Recurring Revenue"
-          value={`$${(metrics.mrrUsd / 1000).toFixed(2)}k`}
-          subValue={`${metrics.proSubscribers.toLocaleString()} pro · ${metrics.trialUsers} trial`}
-          change={+12.3}
-          changeLabel="MoM"
+          label="Est. MRR"
+          value={`$${metrics.mrrUsd.toLocaleString()}`}
+          subValue={`${metrics.proSubscribers.toLocaleString()} pro · ${metrics.trialUsers} trial · est`}
           icon={Gauge}
           accent="purple"
           mono
           loading={loading}
         />
         <MetricCard
-          label="Avg. Mood Score (24h)"
-          value={`${metrics.avgMoodToday} / 5`}
-          subValue={`7d avg ${metrics.avgMood7d} · ${metrics.checkinRate}% check-in rate`}
-          change={metrics.moodChange}
+          label="Avg. Energy Score (24h)"
+          value={metrics.avgEnergyToday > 0 ? `${metrics.avgEnergyToday} / 5` : '—'}
+          subValue={
+            metrics.avgEnergy7d > 0
+              ? `7d avg ${metrics.avgEnergy7d} · ${metrics.checkinRate}% journal rate`
+              : `${metrics.checkinRate}% journal rate`
+          }
           icon={Brain}
           accent="amber"
           loading={loading}

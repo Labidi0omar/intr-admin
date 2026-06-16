@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import type { Session } from '@supabase/supabase-js';
 import { supabase } from '../utils/supabaseClient';
 import { ShieldAlert, LogIn, Lock, Mail, Loader2 } from 'lucide-react';
 
@@ -6,10 +7,10 @@ interface AuthGuardProps {
   children: React.ReactNode;
 }
 
-const ADMIN_EMAIL = 'test@gmail.com';
-
 export default function AuthGuard({ children }: AuthGuardProps) {
-  const [session, setSession] = useState<any>(null);
+  const [session, setSession] = useState<Session | null>(null);
+  // null = not yet resolved; boolean = resolved admin flag from the DB.
+  const [isAdmin, setIsAdmin] = useState<boolean | null>(null);
   const [loading, setLoading] = useState(true);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -17,19 +18,43 @@ export default function AuthGuard({ children }: AuthGuardProps) {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    // Check initial session
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session);
-      setLoading(false);
-    });
+    let active = true;
 
-    // Listen to auth state changes
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-      setSession(session);
+    // Resolve the admin flag for a session by reading the caller's OWN profile
+    // row (allowed by the existing profiles_select_own RLS policy). This is
+    // defense-in-depth: the real enforcement is the RLS SELECT policies, which
+    // already return zero rows from every table to a non-admin.
+    async function resolve(nextSession: Session | null) {
+      if (!active) return;
+      setSession(nextSession);
+
+      if (!nextSession) {
+        setIsAdmin(null);
+        setLoading(false);
+        return;
+      }
+
+      const { data, error } = await supabase
+        .from('profiles')
+        .select('is_admin')
+        .eq('id', nextSession.user.id)
+        .maybeSingle();
+
+      if (!active) return;
+      // On any error (e.g. no profile row), fail closed — treat as non-admin.
+      setIsAdmin(!error && data?.is_admin === true);
       setLoading(false);
+    }
+
+    supabase.auth.getSession().then(({ data: { session } }) => resolve(session));
+
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+      setLoading(true);
+      resolve(session);
     });
 
     return () => {
+      active = false;
       subscription.unsubscribe();
     };
   }, []);
@@ -53,7 +78,7 @@ export default function AuthGuard({ children }: AuthGuardProps) {
       if (error) {
         setErrorMsg(error.message);
       }
-    } catch (err: any) {
+    } catch {
       setErrorMsg('An unexpected error occurred. Please try again.');
     } finally {
       setAuthLoading(false);
@@ -86,7 +111,7 @@ export default function AuthGuard({ children }: AuthGuardProps) {
           {/* Brand Header */}
           <div className="flex flex-col items-center gap-3 text-center">
             <img
-              src="/logo.jpg"
+              src={`${import.meta.env.BASE_URL}logo.jpg`}
               alt="Intr Logo"
               className="w-14 h-14 rounded-xl border border-[#1F2937] shadow-lg object-cover"
             />
@@ -158,11 +183,11 @@ export default function AuthGuard({ children }: AuthGuardProps) {
     );
   }
 
-  // Authenticated, check email authorization
+  // Authenticated — gate on the DB-backed admin flag (defense-in-depth on top
+  // of the RLS policies that already restrict every table to admins).
   const userEmail = session.user?.email;
-  const isAuthorized = userEmail === ADMIN_EMAIL;
 
-  if (!isAuthorized) {
+  if (isAdmin !== true) {
     return (
       <div className="min-h-screen bg-black flex items-center justify-center p-4">
         <div className="card w-full max-w-sm bg-[#0a0a0a] border border-[#EF4444]/20 rounded-xl p-8 flex flex-col gap-5 text-center shadow-2xl relative overflow-hidden">

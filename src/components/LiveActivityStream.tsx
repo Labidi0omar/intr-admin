@@ -2,6 +2,10 @@ import { useState, useEffect, useRef } from 'react';
 import { Activity, Zap, ShieldAlert, AlertTriangle } from 'lucide-react';
 import { supabase } from '../utils/supabaseClient';
 import { timeAgo } from '../utils/dateUtils';
+// Columns used:
+//   profiles:         id, username (nullable text)
+//   workout_sessions: id, user_id, completed, completed_at, workout_type, created_at, is_recovery
+//   journal_entries:  user_id, date, created_at, user_text
 
 export interface StreamEvent {
   id: string;
@@ -54,21 +58,25 @@ export default function LiveActivityStream() {
         setLoading(true);
         setError(null);
 
-        // Fetch profiles for username lookup
+        // Fetch profiles for username lookup (username is nullable in schema)
         const { data: profiles, error: pErr } = await supabase.from('profiles').select('id, username');
         if (pErr) throw pErr;
 
-        profiles?.forEach(p => userMap.set(p.id, p.username));
+        // username is TEXT (nullable) — fall back to 'user' when null
+        profiles?.forEach(p => userMap.set(p.id, p.username ?? 'user'));
 
-        // Fetch recent completed/started workouts
+        // Fetch recent training sessions (exclude recovery via is_recovery=false)
+        // Columns: id, user_id, completed, completed_at, workout_type, created_at
         const { data: workouts, error: wErr } = await supabase
           .from('workout_sessions')
           .select('id, user_id, completed, completed_at, workout_type, created_at')
+          .eq('is_recovery', false)
           .order('created_at', { ascending: false })
           .limit(20);
         if (wErr) throw wErr;
 
         // Fetch recent journal entries
+        // Columns: user_id, date, created_at, user_text
         const { data: journals, error: jErr } = await supabase
           .from('journal_entries')
           .select('user_id, date, created_at, user_text')
@@ -113,9 +121,9 @@ export default function LiveActivityStream() {
         list.sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime());
         setEvents(list.slice(0, 30));
 
-      } catch (err: any) {
+      } catch (err) {
         console.error('Failed to initialize activity feed:', err);
-        setError(err.message || 'Database connection error.');
+        setError(err instanceof Error ? err.message : 'Database connection error.');
       } finally {
         setLoading(false);
       }
@@ -123,60 +131,66 @@ export default function LiveActivityStream() {
 
     initActivity();
 
-    // Subscribe to real-time additions
+    // Real-time subscription — only training sessions (we filter is_recovery on the stream
+    // client-side from payload since realtime doesn't support column filters in this SDK version)
     const channel = supabase
       .channel('realtime-dashboard-feed')
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'workout_sessions' }, async (payload) => {
         if (isPaused) return;
         const row = payload.new;
-        const userId = row.user_id;
+        const userId = row.user_id as string | undefined;
         if (!userId) return;
+        // Skip recovery sessions in the live feed
+        if (row.is_recovery === true) return;
 
         let username = userMap.get(userId);
         if (!username) {
           const { data } = await supabase.from('profiles').select('username').eq('id', userId).single();
-          const dbUsername = data?.username || 'user';
+          // username is nullable
+          const dbUsername = (data?.username as string | null) ?? 'user';
           userMap.set(userId, dbUsername);
           username = dbUsername;
         }
-        const date = new Date(row.completed_at || row.created_at || new Date().toISOString());
+        const date = new Date((row.completed_at || row.created_at || new Date().toISOString()) as string);
+        const workoutLabel = (row.workout_type as string | null) || 'Workout';
         const newEv: StreamEvent = {
-          id: row.id,
-          message: row.completed 
-            ? `@${username} completed session "${row.workout_type || 'Workout'}"`
-            : `@${username} started session "${row.workout_type || 'Workout'}"`,
+          id: row.id as string,
+          message: row.completed
+            ? `@${username} completed session "${workoutLabel}"`
+            : `@${username} started session "${workoutLabel}"`,
           event_type: row.completed ? 'workout_completed' : 'workout_started',
           color: row.completed ? 'sage' : 'blue',
           timestamp: date,
-          age_label: 'just now'
+          age_label: 'just now',
         };
         setEvents(prev => [newEv, ...prev].slice(0, 30));
       })
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'journal_entries' }, async (payload) => {
         if (isPaused) return;
         const row = payload.new;
-        const userId = row.user_id;
+        const userId = row.user_id as string | undefined;
         if (!userId) return;
 
         let username = userMap.get(userId);
         if (!username) {
           const { data } = await supabase.from('profiles').select('username').eq('id', userId).single();
-          const dbUsername = data?.username || 'user';
+          const dbUsername = (data?.username as string | null) ?? 'user';
           userMap.set(userId, dbUsername);
           username = dbUsername;
         }
-        const date = new Date(row.created_at || new Date().toISOString());
-        const text = row.user_text || '';
+        const date = new Date((row.created_at || new Date().toISOString()) as string);
+        // user_text is the correct column name (not 'text' or 'content')
+        const text = (row.user_text as string | null) ?? '';
         const mood = text.toLowerCase();
         const isNegative = mood.includes('off') || mood.includes('flat') || mood.includes('tired') || mood.includes('bad');
-        
+
         const newEv: StreamEvent = {
-          id: `journal_${userId}_${row.date || date.toISOString().split('T')[0]}`,
+          id: `journal_${userId}_${(row.date as string | null) || date.toISOString().split('T')[0]}`,
           message: `@${username} logged reflection: "${text.slice(0, 35)}${text.length > 35 ? '...' : ''}"`,
           event_type: 'reflection',
           color: isNegative ? 'amber' : 'blue',
           timestamp: date,
-          age_label: 'just now'
+          age_label: 'just now',
         };
         setEvents(prev => [newEv, ...prev].slice(0, 30));
       })

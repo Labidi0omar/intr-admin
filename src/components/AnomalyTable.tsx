@@ -2,6 +2,9 @@ import { useState, useEffect } from 'react';
 import { AlertTriangle, Eye, EyeOff, ChevronUp, ChevronDown, ShieldAlert } from 'lucide-react';
 import { supabase } from '../utils/supabaseClient';
 import { formatTimestamp } from '../utils/dateUtils';
+// Columns used:
+//   profiles:         id, username (nullable text)
+//   workout_sessions: id, user_id, planned_date, completed, completed_at, energy_level, is_recovery
 
 export type AnomalySeverity = 'critical' | 'warning' | 'watch';
 export type AnomalyType = 'streak_drop' | 'consecutive_negative_mood' | 'energy_collapse' | 'churn_signal' | 'engagement_gap';
@@ -88,14 +91,18 @@ export default function AnomalyTable() {
         setLoading(true);
         setError(null);
         
-        // Fetch profiles
-        const { data: profiles, error: pErr } = await supabase.from('profiles').select('id, username');
+        // Fetch profiles — username is TEXT (nullable)
+        const { data: profiles, error: pErr } = await supabase
+          .from('profiles')
+          .select('id, username');
         if (pErr) throw pErr;
 
-        // Fetch recent sessions
+        // Fetch training sessions ordered newest-first (exclude recovery)
+        // Columns: id, user_id, planned_date, completed, completed_at, energy_level
         const { data: sessions, error: sErr } = await supabase
           .from('workout_sessions')
           .select('id, user_id, planned_date, completed, completed_at, energy_level')
+          .eq('is_recovery', false)
           .order('planned_date', { ascending: false });
         if (sErr) throw sErr;
 
@@ -104,39 +111,47 @@ export default function AnomalyTable() {
           return;
         }
 
-        const userMap = new Map(profiles.map(p => [p.id, p.username]));
+        const userMap = new Map(profiles.map(p => [p.id, (p.username as string | null) ?? 'user']));
         const grouped = new Map<string, typeof sessions>();
         
         sessions?.forEach(s => {
-          const list = grouped.get(s.user_id) || [];
+          if (!s.user_id) return; // guard against null user_id
+          const list = grouped.get(s.user_id) ?? [];
           list.push(s);
           grouped.set(s.user_id, list);
         });
 
         const list: SelfAwarenessAnomaly[] = [];
 
-        // Run client-side telemetry analysis for anomalies
+        // Run client-side telemetry analysis per user
         grouped.forEach((userSessions, userId) => {
-          const username = userMap.get(userId) || 'user';
-          const sortedSessions = [...userSessions].sort((a, b) => b.planned_date.localeCompare(a.planned_date));
-          
-          // 1. Energy Collapse (consecutive completed low energy workouts)
-          const completedSessions = sortedSessions.filter(s => s.completed);
+          if (!userId) return;
+          const username = userMap.get(userId) ?? 'user';
+          // Sort descending by planned_date (string ISO comparison is valid for dates)
+          const sorted = [...userSessions].sort((a, b) =>
+            (b.planned_date ?? '').localeCompare(a.planned_date ?? '')
+          );
+
+          // ── 1. Energy Collapse: ≥2 consecutive completed low-energy training sessions
+          const completedSessions = sorted.filter(s => s.completed === true);
           let consecutiveLow = 0;
           for (const s of completedSessions) {
             if (s.energy_level === 'low') consecutiveLow++;
             else break;
           }
-
           if (consecutiveLow >= 2) {
+            const lastDate =
+              completedSessions[0]?.completed_at?.split('T')[0] ??
+              completedSessions[0]?.planned_date ??
+              '';
             list.push({
               id: `anom_low_${userId}`,
               user_id: userId,
               username,
               anomaly_type: 'energy_collapse',
               severity: consecutiveLow >= 3 ? 'critical' : 'warning',
-              detail: `${consecutiveLow} consecutive workouts logged with low energy. Critical risk of central nervous system exhaustion or physical overtraining.`,
-              last_checkin_date: completedSessions[0]?.completed_at?.split('T')[0] || completedSessions[0]?.planned_date || '',
+              detail: `${consecutiveLow} consecutive training sessions completed with low energy — risk of overtraining or CNS fatigue.`,
+              last_checkin_date: lastDate,
               streak_before: 7,
               streak_now: Math.max(0, 7 - consecutiveLow),
               avg_mood_score: 1.5,
@@ -145,19 +160,25 @@ export default function AnomalyTable() {
             });
           }
 
-          // 2. Engagement Gap (overdue missed workouts)
+          // ── 2. Engagement Gap: ≥3 consecutive missed (not completed) planned sessions
           const todayISO = new Date().toISOString().split('T')[0];
-          const missedOverdue = sortedSessions.filter(s => !s.completed && s.planned_date < todayISO);
-          
+          // Only count sessions that were planned in the past (not future dates)
+          const missedOverdue = sorted.filter(
+            s => s.completed !== true && (s.planned_date ?? '') < todayISO
+          );
           if (missedOverdue.length >= 3) {
+            const lastActiveDate =
+              completedSessions[0]?.completed_at?.split('T')[0] ??
+              completedSessions[0]?.planned_date ??
+              'never';
             list.push({
               id: `anom_gap_${userId}`,
               user_id: userId,
               username,
               anomaly_type: 'engagement_gap',
               severity: missedOverdue.length >= 5 ? 'critical' : 'warning',
-              detail: `Missed ${missedOverdue.length} planned workouts in a row. Habit adherence score dropped below critical baseline.`,
-              last_checkin_date: completedSessions[0]?.completed_at?.split('T')[0] || completedSessions[0]?.planned_date || 'never',
+              detail: `Missed ${missedOverdue.length} consecutive planned training sessions. Adherence score below critical threshold.`,
+              last_checkin_date: lastActiveDate,
               streak_before: 14,
               streak_now: 0,
               avg_mood_score: 2.2,
@@ -168,9 +189,9 @@ export default function AnomalyTable() {
         });
 
         setAnomalies(list);
-      } catch (err: any) {
+      } catch (err) {
         console.error('Failed to load anomalies:', err);
-        setError(err.message || 'Error executing database telemetry fetch');
+        setError(err instanceof Error ? err.message : 'Error executing database telemetry fetch');
       } finally {
         setLoading(false);
       }
@@ -182,10 +203,10 @@ export default function AnomalyTable() {
   const sorted = [...anomalies]
     .filter(a => filterSeverity === 'all' || a.severity === filterSeverity)
     .sort((a, b) => {
-      let cmp = 0;
-      if (sortKey === 'severity') cmp = SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity];
-      else if (sortKey === 'flagged_at') cmp = a.flagged_at.localeCompare(b.flagged_at);
-      else cmp = a.avg_mood_score - b.avg_mood_score;
+      const cmp =
+        sortKey === 'severity' ? SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity]
+        : sortKey === 'flagged_at' ? a.flagged_at.localeCompare(b.flagged_at)
+        : a.avg_mood_score - b.avg_mood_score;
       return sortAsc ? cmp : -cmp;
     });
 
@@ -197,7 +218,7 @@ export default function AnomalyTable() {
   const markReviewed = (id: string) =>
     setAnomalies(prev => prev.map(a => a.id === id ? { ...a, reviewed: !a.reviewed } : a));
 
-  const SortIcon = ({ col }: { col: SortKey }) =>
+  const renderSortIcon = (col: SortKey) =>
     sortKey === col
       ? (sortAsc ? <ChevronUp size={10} className="text-[#87A96B]" /> : <ChevronDown size={10} className="text-[#87A96B]" />)
       : <ChevronDown size={10} className="text-[#2d3748]" />;
@@ -276,20 +297,20 @@ export default function AnomalyTable() {
               onClick={() => toggleSort('severity')}
               className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-widest text-[#4B5563] hover:text-[#9CA3AF] cursor-pointer transition-colors"
             >
-              Severity <SortIcon col="severity" />
+              Severity {renderSortIcon('severity')}
             </button>
             <span className="text-[10px] font-semibold uppercase tracking-widest text-[#4B5563]">Type</span>
             <button
               onClick={() => toggleSort('avg_mood_score')}
               className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-widest text-[#4B5563] hover:text-[#9CA3AF] cursor-pointer transition-colors"
             >
-              Mood <SortIcon col="avg_mood_score" />
+              Mood {renderSortIcon('avg_mood_score')}
             </button>
             <button
               onClick={() => toggleSort('flagged_at')}
               className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-widest text-[#4B5563] hover:text-[#9CA3AF] cursor-pointer transition-colors"
             >
-              Flagged <SortIcon col="flagged_at" />
+              Flagged {renderSortIcon('flagged_at')}
             </button>
             <span className="text-[10px] font-semibold uppercase tracking-widest text-[#4B5563] text-right">Ack</span>
           </div>

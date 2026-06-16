@@ -36,7 +36,7 @@ export default function Sidebar({ navItems, activeView, onNavigate }: SidebarPro
         <div className="flex items-center gap-3">
           {/* Logo mark */}
           <img
-            src="/logo.jpg"
+            src={`${import.meta.env.BASE_URL}logo.jpg`}
             alt="Intr Logo"
             style={{
               width: 32,
